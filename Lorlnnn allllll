@@ -1,2 +1,675 @@
+--[[
+    AIR DIVE v18.0
+    - U key = dive trigger (instead of left click)
+    - Camera direction only
+    - Adaptive gravity/fall/turn threshold
+    - Red theme, Hold mode, Cooldown in settings
+]]
 
-loadstring(game:HttpGet("https://raw.githubusercontent.com/LORLN9/LORLN-PRO/refs/heads/main/Lorlnnnn"))()
+if _G.AirDiveInstance then
+    pcall(function() _G.AirDiveInstance:Destroy() end)
+    _G.AirDiveInstance = nil
+end
+
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local Workspace = game:GetService("Workspace")
+
+local player = Players.LocalPlayer
+
+-- ========================
+-- Config
+-- ========================
+local config = {
+    DragPower = 180,
+    MasterEnabled = true,
+    HoldMode = false,
+    Cooldown = 2,
+    ClickGap = 0.25,
+    OriginalGravity = Workspace.Gravity,
+    DiveKey = Enum.KeyCode.U,   -- ✅ زر التفعيل
+}
+
+-- ========================
+-- State
+-- ========================
+local character, humanoid, rootPart
+local bodyVelocity
+local isDiving = false
+local isHolding = false
+local cooldownEndTime = 0
+local lastTriggerTime = 0
+local diveStartYaw = nil
+local lastCameraYaw = nil
+local heartbeatConn
+local raycastParams = RaycastParams.new()
+raycastParams.FilterType = Enum.RaycastFilterType.Exclude
+
+-- ========================
+-- Air Detection
+-- ========================
+local function isAirborne()
+    if not humanoid or not rootPart or not rootPart.Parent then return false end
+    local state = humanoid:GetState()
+    if state == Enum.HumanoidStateType.Jumping then return true end
+    if state == Enum.HumanoidStateType.Freefall then return true end
+    if state == Enum.HumanoidStateType.Flying then return true end
+    if state == Enum.HumanoidStateType.Swimming then return true end
+    if humanoid.FloorMaterial == Enum.Material.Air then
+        local vel = rootPart.AssemblyLinearVelocity
+        if math.abs(vel.Y) > 0.5 then return true end
+    end
+    return false
+end
+
+local function isOnCooldown()
+    return os.clock() < cooldownEndTime
+end
+
+local function startCooldown()
+    if config.Cooldown > 0 then
+        cooldownEndTime = os.clock() + config.Cooldown
+    end
+end
+
+-- ========================
+-- Yaw helpers
+-- ========================
+local function getYawFromVector(v)
+    return math.deg(math.atan2(v.X, v.Z))
+end
+
+local function getCameraYaw()
+    local cam = Workspace.CurrentCamera
+    if not cam then return 0 end
+    return getYawFromVector(cam.CFrame.LookVector)
+end
+
+local function angleDifference(a, b)
+    local diff = (a - b + 180) % 360 - 180
+    return math.abs(diff)
+end
+
+-- ========================
+-- Adaptive Control
+-- ========================
+local function computeAdaptiveGravity()
+    if not rootPart then return 0.4 end
+    local speed = rootPart.AssemblyLinearVelocity.Magnitude
+    local height = rootPart.Position.Y
+    local speedFactor = math.clamp(speed / 200, 0, 1)
+    local heightFactor = math.clamp(height / 500, 0, 1)
+    local g = 0.55 - (speedFactor * 0.25) - (heightFactor * 0.15)
+    return math.clamp(g, 0.15, 0.55)
+end
+
+local function computeAdaptiveFallSpeed()
+    if not rootPart then return 40 end
+    local speed = rootPart.AssemblyLinearVelocity.Magnitude
+    local height = rootPart.Position.Y
+    local speedFactor = math.clamp(speed / 200, 0, 1)
+    local heightFactor = math.clamp(height / 500, 0, 1)
+    local fs = 60 - (speedFactor * 30) - (heightFactor * 10)
+    return math.clamp(fs, 20, 60)
+end
+
+local function computeAdaptiveTurnThreshold(angularSpeed)
+    local t = 15 - math.clamp(angularSpeed / 20, 0, 10)
+    return math.clamp(t, 5, 15)
+end
+
+-- ========================
+-- Dive Logic
+-- ========================
+local function stopDive()
+    if not isDiving and not bodyVelocity then return end
+    isDiving = false
+    diveStartYaw = nil
+    lastCameraYaw = nil
+    if bodyVelocity then bodyVelocity:Destroy() bodyVelocity = nil end
+    if heartbeatConn then heartbeatConn:Disconnect() heartbeatConn = nil end
+    Workspace.Gravity = config.OriginalGravity
+    updateStatusLabel()
+end
+
+local function getDirection()
+    local cam = Workspace.CurrentCamera
+    if cam then
+        local look = cam.CFrame.LookVector
+        local flat = Vector3.new(look.X, 0, look.Z)
+        if flat.Magnitude > 0.01 then
+            return flat.Unit
+        end
+    end
+    return Vector3.zero
+end
+
+local function clampFallSpeed(yVel, maxFall)
+    if yVel < -maxFall then
+        return -maxFall
+    end
+    return yVel
+end
+
+local function startDive(ignoreCooldown)
+    if isDiving or not rootPart or not humanoid then return end
+    if not config.MasterEnabled then return end
+    if not isAirborne() then return end
+    if not ignoreCooldown and isOnCooldown() then return end
+    isDiving = true
+
+    diveStartYaw = getCameraYaw()
+    lastCameraYaw = diveStartYaw
+
+    Workspace.Gravity = config.OriginalGravity * 0.4
+
+    bodyVelocity = Instance.new("BodyVelocity")
+    bodyVelocity.Name = "BV"
+    bodyVelocity.MaxForce = Vector3.new(1e6, 0, 1e6)
+    bodyVelocity.P = 20000
+    bodyVelocity.Parent = rootPart
+
+    local dir = getDirection()
+    if dir.Magnitude < 0.01 then
+        stopDive()
+        return
+    end
+    local v0 = rootPart.AssemblyLinearVelocity
+    bodyVelocity.Velocity = Vector3.new(
+        dir.X * config.DragPower,
+        clampFallSpeed(v0.Y, 40),
+        dir.Z * config.DragPower
+    )
+
+    updateStatusLabel()
+
+    heartbeatConn = RunService.Heartbeat:Connect(function(dt)
+        if not isDiving or not rootPart or not rootPart.Parent then
+            stopDive()
+            return
+        end
+
+        if config.HoldMode and not isHolding then
+            stopDive()
+            startCooldown()
+            return
+        end
+
+        if not isAirborne() then
+            stopDive()
+            startCooldown()
+            return
+        end
+
+        local currentYaw = getCameraYaw()
+        local yawSpeed = 0
+        if lastCameraYaw and dt > 0 then
+            yawSpeed = angleDifference(currentYaw, lastCameraYaw) / dt
+        end
+        lastCameraYaw = currentYaw
+
+        local adaptiveTurn = computeAdaptiveTurnThreshold(yawSpeed)
+
+        if diveStartYaw then
+            if angleDifference(currentYaw, diveStartYaw) > adaptiveTurn then
+                stopDive()
+                startCooldown()
+                return
+            end
+        end
+
+        if humanoid.MoveDirection.Magnitude > 0.1 then
+            stopDive()
+            startCooldown()
+            return
+        end
+
+        local adaptiveG = computeAdaptiveGravity()
+        Workspace.Gravity = config.OriginalGravity * adaptiveG
+
+        local adaptiveFall = computeAdaptiveFallSpeed()
+
+        local dir2 = getDirection()
+        if dir2.Magnitude < 0.01 then
+            stopDive()
+            startCooldown()
+            return
+        end
+
+        local v = rootPart.AssemblyLinearVelocity
+        bodyVelocity.Velocity = Vector3.new(
+            dir2.X * config.DragPower,
+            clampFallSpeed(v.Y, adaptiveFall),
+            dir2.Z * config.DragPower
+        )
+    end)
+end
+
+-- ========================
+-- UI (RED THEME)
+-- ========================
+local screenGui = Instance.new("ScreenGui")
+screenGui.Name = "AirDiveUI"
+screenGui.ResetOnSpawn = false
+screenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+screenGui.Parent = player:WaitForChild("PlayerGui")
+
+local mainFrame = Instance.new("Frame")
+mainFrame.Name = "MainFrame"
+mainFrame.Size = UDim2.new(0, 200, 0, 215)
+mainFrame.Position = UDim2.new(0.5, -100, 0.5, -107)
+mainFrame.BackgroundColor3 = Color3.fromRGB(28, 15, 15)
+mainFrame.BackgroundTransparency = 0.15
+mainFrame.BorderSizePixel = 0
+mainFrame.Active = true
+mainFrame.Draggable = true
+mainFrame.Parent = screenGui
+
+local corner = Instance.new("UICorner")
+corner.CornerRadius = UDim.new(0, 10)
+corner.Parent = mainFrame
+
+local stroke = Instance.new("UIStroke")
+stroke.Color = Color3.fromRGB(220, 40, 40)
+stroke.Thickness = 1
+stroke.Transparency = 0.4
+stroke.Parent = mainFrame
+
+local title = Instance.new("TextLabel")
+title.Size = UDim2.new(1, 0, 0, 28)
+title.BackgroundTransparency = 1
+title.Text = "AIR DIVE"
+title.TextColor3 = Color3.fromRGB(255, 70, 70)
+title.Font = Enum.Font.GothamBold
+title.TextSize = 16
+title.Parent = mainFrame
+
+local statusLabel = Instance.new("TextLabel")
+statusLabel.Size = UDim2.new(1, 0, 0, 16)
+statusLabel.Position = UDim2.new(0, 0, 0, 26)
+statusLabel.BackgroundTransparency = 1
+statusLabel.Text = "READY"
+statusLabel.TextColor3 = Color3.fromRGB(180, 120, 120)
+statusLabel.Font = Enum.Font.Gotham
+statusLabel.TextSize = 11
+statusLabel.Parent = mainFrame
+
+function updateStatusLabel()
+    if not statusLabel then return end
+    if not config.MasterEnabled then
+        statusLabel.Text = "✕ DISABLED (O)"
+        statusLabel.TextColor3 = Color3.fromRGB(120, 60, 60)
+    elseif isDiving then
+        statusLabel.Text = "● DIVING"
+        statusLabel.TextColor3 = Color3.fromRGB(255, 60, 60)
+    elseif isOnCooldown() then
+        statusLabel.Text = string.format("◌ COOLDOWN %.1fs", cooldownEndTime - os.clock())
+        statusLabel.TextColor3 = Color3.fromRGB(255, 160, 80)
+    else
+        statusLabel.Text = "○ READY (Press U)"
+        statusLabel.TextColor3 = Color3.fromRGB(180, 140, 140)
+    end
+end
+
+local holdBtn = Instance.new("TextButton")
+holdBtn.Size = UDim2.new(0.9, 0, 0, 26)
+holdBtn.Position = UDim2.new(0.05, 0, 0, 46)
+holdBtn.BackgroundColor3 = Color3.fromRGB(80, 30, 30)
+holdBtn.Text = "Hold: OFF  (U = اندفاع)"
+holdBtn.TextColor3 = Color3.fromRGB(255, 220, 220)
+holdBtn.Font = Enum.Font.Gotham
+holdBtn.TextSize = 11
+holdBtn.Parent = mainFrame
+
+local hCorner = Instance.new("UICorner")
+hCorner.CornerRadius = UDim.new(0, 6)
+hCorner.Parent = holdBtn
+
+local dragLabel = Instance.new("TextLabel")
+dragLabel.Size = UDim2.new(1, 0, 0, 18)
+dragLabel.Position = UDim2.new(0, 0, 0, 82)
+dragLabel.BackgroundTransparency = 1
+dragLabel.Text = "DRAG  •  " .. config.DragPower
+dragLabel.TextColor3 = Color3.fromRGB(230, 200, 200)
+dragLabel.Font = Enum.Font.Gotham
+dragLabel.TextSize = 12
+dragLabel.Parent = mainFrame
+
+local sliderBg = Instance.new("Frame")
+sliderBg.Size = UDim2.new(0.9, 0, 0, 8)
+sliderBg.Position = UDim2.new(0.05, 0, 0, 102)
+sliderBg.BackgroundColor3 = Color3.fromRGB(60, 35, 35)
+sliderBg.BorderSizePixel = 0
+sliderBg.Parent = mainFrame
+
+local sCorner = Instance.new("UICorner")
+sCorner.CornerRadius = UDim.new(1, 0)
+sCorner.Parent = sliderBg
+
+local minDrag, maxDrag = 20, 500
+local initialRatio = (config.DragPower - minDrag) / (maxDrag - minDrag)
+
+local sliderFill = Instance.new("Frame")
+sliderFill.Size = UDim2.new(initialRatio, 0, 1, 0)
+sliderFill.BackgroundColor3 = Color3.fromRGB(220, 50, 50)
+sliderFill.BorderSizePixel = 0
+sliderFill.Parent = sliderBg
+
+local fCorner = Instance.new("UICorner")
+fCorner.CornerRadius = UDim.new(1, 0)
+fCorner.Parent = sliderFill
+
+local sliderKnob = Instance.new("Frame")
+sliderKnob.Size = UDim2.new(0, 14, 0, 14)
+sliderKnob.Position = UDim2.new(initialRatio, -7, 0.5, -7)
+sliderKnob.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
+sliderKnob.Parent = sliderBg
+
+local kCorner = Instance.new("UICorner")
+kCorner.CornerRadius = UDim.new(1, 0)
+kCorner.Parent = sliderKnob
+
+local hintLabel = Instance.new("TextLabel")
+hintLabel.Size = UDim2.new(1, 0, 0, 16)
+hintLabel.Position = UDim2.new(0, 0, 0, 124)
+hintLabel.BackgroundTransparency = 1
+hintLabel.Text = "[U] = اندفاع (بالهواء فقط)"
+hintLabel.TextColor3 = Color3.fromRGB(255, 140, 140)
+hintLabel.Font = Enum.Font.Gotham
+hintLabel.TextSize = 11
+hintLabel.Parent = mainFrame
+
+local hint2 = Instance.new("TextLabel")
+hint2.Size = UDim2.new(1, 0, 0, 14)
+hint2.Position = UDim2.new(0, 0, 0, 142)
+hint2.BackgroundTransparency = 1
+hint2.Text = "اتجاه: الكاميرا | [O] = تعطيل"
+hint2.TextColor3 = Color3.fromRGB(200, 120, 100)
+hint2.Font = Enum.Font.Gotham
+hint2.TextSize = 10
+hint2.Parent = mainFrame
+
+local hideHint = Instance.new("TextLabel")
+hideHint.Size = UDim2.new(1, 0, 0, 14)
+hideHint.Position = UDim2.new(0, 0, 1, -18)
+hideHint.BackgroundTransparency = 1
+hideHint.Text = "[P] إخفاء الكل"
+hideHint.TextColor3 = Color3.fromRGB(150, 100, 100)
+hideHint.Font = Enum.Font.Gotham
+hideHint.TextSize = 9
+hideHint.Parent = mainFrame
+
+local draggingSlider = false
+
+local function updateSlider(mouseX)
+    local absPos = sliderBg.AbsolutePosition
+    local absSize = sliderBg.AbsoluteSize
+    local r = math.clamp((mouseX - absPos.X) / absSize.X, 0, 1)
+    local v = math.floor(minDrag + r * (maxDrag - minDrag))
+    config.DragPower = v
+    sliderFill.Size = UDim2.new(r, 0, 1, 0)
+    sliderKnob.Position = UDim2.new(r, -7, 0.5, -7)
+    dragLabel.Text = "DRAG  •  " .. v
+end
+
+sliderBg.InputBegan:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.MouseButton1
+       or input.UserInputType == Enum.UserInputType.Touch then
+        draggingSlider = true
+        updateSlider(input.Position.X)
+    end
+end)
+UserInputService.InputChanged:Connect(function(input)
+    if draggingSlider and (input.UserInputType == Enum.UserInputType.MouseMovement
+       or input.UserInputType == Enum.UserInputType.Touch) then
+        updateSlider(input.Position.X)
+    end
+end)
+UserInputService.InputEnded:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.MouseButton1
+       or input.UserInputType == Enum.UserInputType.Touch then
+        draggingSlider = false
+    end
+end)
+
+local function updateHoldVisual()
+    if config.HoldMode then
+        holdBtn.Text = "Hold: ON  (لازم تضغط U)"
+        holdBtn.BackgroundColor3 = Color3.fromRGB(220, 50, 50)
+    else
+        holdBtn.Text = "Hold: OFF  (U = اندفاع)"
+        holdBtn.BackgroundColor3 = Color3.fromRGB(80, 30, 30)
+    end
+end
+
+holdBtn.MouseButton1Click:Connect(function()
+    config.HoldMode = not config.HoldMode
+    updateHoldVisual()
+end)
+
+-- ⚙ Settings (Cooldown فقط)
+local settingsBtn = Instance.new("TextButton")
+settingsBtn.Size = UDim2.new(0, 36, 0, 36)
+settingsBtn.Position = UDim2.new(1, -46, 0, 10)
+settingsBtn.BackgroundColor3 = Color3.fromRGB(28, 15, 15)
+settingsBtn.BackgroundTransparency = 0.2
+settingsBtn.Text = "⚙"
+settingsBtn.TextColor3 = Color3.fromRGB(255, 100, 100)
+settingsBtn.Font = Enum.Font.GothamBold
+settingsBtn.TextSize = 20
+settingsBtn.BorderSizePixel = 0
+settingsBtn.Parent = screenGui
+
+local sbCorner = Instance.new("UICorner")
+sbCorner.CornerRadius = UDim.new(0, 8)
+sbCorner.Parent = settingsBtn
+
+local sbStroke = Instance.new("UIStroke")
+sbStroke.Color = Color3.fromRGB(220, 40, 40)
+sbStroke.Thickness = 1
+sbStroke.Transparency = 0.5
+sbStroke.Parent = settingsBtn
+
+local settingsPanel = Instance.new("Frame")
+settingsPanel.Size = UDim2.new(0, 180, 0, 70)
+settingsPanel.Position = UDim2.new(1, -190, 0, 52)
+settingsPanel.BackgroundColor3 = Color3.fromRGB(35, 20, 20)
+settingsPanel.BackgroundTransparency = 0.1
+settingsPanel.BorderSizePixel = 0
+settingsPanel.Visible = false
+settingsPanel.Parent = screenGui
+
+local spCorner = Instance.new("UICorner")
+spCorner.CornerRadius = UDim.new(0, 8)
+spCorner.Parent = settingsPanel
+
+local spStroke = Instance.new("UIStroke")
+spStroke.Color = Color3.fromRGB(220, 40, 40)
+spStroke.Thickness = 1
+spStroke.Transparency = 0.5
+spStroke.Parent = settingsPanel
+
+local spTitle = Instance.new("TextLabel")
+spTitle.Size = UDim2.new(1, -16, 0, 18)
+spTitle.Position = UDim2.new(0, 8, 0, 6)
+spTitle.BackgroundTransparency = 1
+spTitle.Text = "COOLDOWN"
+spTitle.TextColor3 = Color3.fromRGB(255, 120, 120)
+spTitle.Font = Enum.Font.GothamBold
+spTitle.TextSize = 11
+spTitle.TextXAlignment = Enum.TextXAlignment.Left
+spTitle.Parent = settingsPanel
+
+local spValue = Instance.new("TextLabel")
+spValue.Size = UDim2.new(1, -16, 0, 16)
+spValue.Position = UDim2.new(0, 8, 0, 24)
+spValue.BackgroundTransparency = 1
+spValue.Text = string.format("%.1fs", config.Cooldown)
+spValue.TextColor3 = Color3.fromRGB(230, 200, 200)
+spValue.Font = Enum.Font.Gotham
+spValue.TextSize = 12
+spValue.TextXAlignment = Enum.TextXAlignment.Right
+spValue.Parent = settingsPanel
+
+local cdBarBg = Instance.new("Frame")
+cdBarBg.Size = UDim2.new(1, -16, 0, 10)
+cdBarBg.Position = UDim2.new(0, 8, 0, 46)
+cdBarBg.BackgroundColor3 = Color3.fromRGB(60, 35, 35)
+cdBarBg.BorderSizePixel = 0
+cdBarBg.Parent = settingsPanel
+
+local cdBarCorner = Instance.new("UICorner")
+cdBarCorner.CornerRadius = UDim.new(1, 0)
+cdBarCorner.Parent = cdBarBg
+
+local minCD, maxCD = 0, 10
+local cdRatio = (config.Cooldown - minCD) / (maxCD - minCD)
+
+local cdBarFill = Instance.new("Frame")
+cdBarFill.Size = UDim2.new(cdRatio, 0, 1, 0)
+cdBarFill.BackgroundColor3 = Color3.fromRGB(255, 120, 60)
+cdBarFill.BorderSizePixel = 0
+cdBarFill.Parent = cdBarBg
+
+local cdBarFillCorner = Instance.new("UICorner")
+cdBarFillCorner.CornerRadius = UDim.new(1, 0)
+cdBarFillCorner.Parent = cdBarFill
+
+local cdKnob = Instance.new("Frame")
+cdKnob.Size = UDim2.new(0, 14, 0, 14)
+cdKnob.Position = UDim2.new(cdRatio, -7, 0.5, -7)
+cdKnob.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
+cdKnob.Parent = cdBarBg
+
+local cdKnobCorner = Instance.new("UICorner")
+cdKnobCorner.CornerRadius = UDim.new(1, 0)
+cdKnobCorner.Parent = cdKnob
+
+local settingsOpen = false
+settingsBtn.MouseButton1Click:Connect(function()
+    settingsOpen = not settingsOpen
+    settingsPanel.Visible = settingsOpen
+end)
+
+local draggingCD = false
+
+local function updateCD(mouseX)
+    local absPos = cdBarBg.AbsolutePosition
+    local absSize = cdBarBg.AbsoluteSize
+    local r = math.clamp((mouseX - absPos.X) / absSize.X, 0, 1)
+    local v = math.floor((minCD + r * (maxCD - minCD)) * 2 + 0.5) / 2
+    config.Cooldown = v
+    cdBarFill.Size = UDim2.new(r, 0, 1, 0)
+    cdKnob.Position = UDim2.new(r, -7, 0.5, -7)
+    spValue.Text = string.format("%.1fs", v)
+end
+
+cdBarBg.InputBegan:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.MouseButton1
+       or input.UserInputType == Enum.UserInputType.Touch then
+        draggingCD = true
+        updateCD(input.Position.X)
+    end
+end)
+UserInputService.InputChanged:Connect(function(input)
+    if draggingCD and (input.UserInputType == Enum.UserInputType.MouseMovement
+       or input.UserInputType == Enum.UserInputType.Touch) then
+        updateCD(input.Position.X)
+    end
+end)
+UserInputService.InputEnded:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.MouseButton1
+       or input.UserInputType == Enum.UserInputType.Touch then
+        draggingCD = false
+    end
+end)
+
+-- ========================
+-- ✅ Input handlers (U key فقط)
+-- ========================
+UserInputService.InputBegan:Connect(function(input, gameProcessed)
+    if input.KeyCode == Enum.KeyCode.P then
+        screenGui.Enabled = not screenGui.Enabled
+        return
+    end
+    if input.KeyCode == Enum.KeyCode.O then
+        config.MasterEnabled = not config.MasterEnabled
+        if not config.MasterEnabled then stopDive() end
+        updateStatusLabel()
+        return
+    end
+
+    if gameProcessed then return end
+
+    -- ✅ U key = اندفاع
+    if input.KeyCode == config.DiveKey then
+        if not isAirborne() then
+            task.wait(0.1)
+            if not isAirborne() then return end
+        end
+
+        local now = os.clock()
+        if now - lastTriggerTime < config.ClickGap then return end
+        lastTriggerTime = now
+
+        isHolding = true
+        if not config.MasterEnabled then return end
+
+        if isDiving then
+            stopDive()
+            startCooldown()
+        else
+            startDive(config.HoldMode)
+        end
+    end
+end)
+
+UserInputService.InputEnded:Connect(function(input)
+    if input.KeyCode == config.DiveKey then
+        if not isHolding then return end
+        isHolding = false
+        if config.HoldMode and isDiving then
+            stopDive()
+            startCooldown()
+        end
+    end
+end)
+
+-- ========================
+-- Lifecycle
+-- ========================
+local function setupCharacter(char)
+    character = char
+    humanoid = char:WaitForChild("Humanoid")
+    rootPart = char:WaitForChild("HumanoidRootPart")
+    raycastParams.FilterDescendantsInstances = {char}
+    isDiving = false
+    isHolding = false
+    diveStartYaw = nil
+    lastCameraYaw = nil
+    if bodyVelocity then bodyVelocity:Destroy() bodyVelocity = nil end
+    Workspace.Gravity = config.OriginalGravity
+    char.AncestryChanged:Connect(function()
+        if not char:IsDescendantOf(Workspace) then stopDive() end
+    end)
+end
+
+if player.Character then setupCharacter(player.Character) end
+player.CharacterAdded:Connect(setupCharacter)
+
+updateStatusLabel()
+updateHoldVisual()
+
+_G.AirDiveInstance = screenGui
+
+screenGui.Destroying:Connect(function()
+    if _G.AirDiveInstance == screenGui then
+        _G.AirDiveInstance = nil
+    end
+    if heartbeatConn then heartbeatConn:Disconnect() end
+    if bodyVelocity then bodyVelocity:Destroy() end
+    Workspace.Gravity = config.OriginalGravity
+end)
+
+print("[AIR DIVE v18.0] U key = dive trigger")
