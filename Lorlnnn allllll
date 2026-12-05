@@ -1,9 +1,9 @@
 --[[
-    AIR DIVE v22.2 (Refined & Clean)
+    AIR DIVE v22.3 (Universal Display Fix)
     ─────────────────────────────────────────────
-    ✦ تصميم محسّن وأكثر وضوحاً مع خطوط أكبر
-    ✦ إزالة كاملة للإيموجيات
-    ✦ زر إغلاق بحرف X فقط بدون إطار إضافي
+    ✦ تحسين الظهور على مختلف الشاشات والأجهزة
+    ✦ تمركز مرن (AnchorPoint) + توافق أفضل مع الواجهات
+    ✦ الحفاظ على التصميم النظيف بدون إيموجيات وزر X نقي
     ─────────────────────────────────────────────
 ]]
 
@@ -17,8 +17,9 @@ local RunService = game:GetService("RunService")
 local UserInputService = game:GetService("UserInputService")
 local Workspace = game:GetService("Workspace")
 local HttpService = game:GetService("HttpService")
+local CoreGui = game:GetService("CoreGui")
 
-local player = Players.LocalPlayer
+local player = Players.LocalPlayer or Players.PlayerAdded:Wait()
 
 -- ============================================================
 -- SAVE SYSTEM
@@ -295,7 +296,7 @@ local function startDive(ignoreCooldown)
 end
 
 -- ============================================================
--- UI — تصميم محسّن، خطوط أكبر، بدون إيموجيات، زر X نقي
+-- UI — توافق شامل مع الشاشات + تصميم نظيف بدون إيموجيات
 -- ============================================================
 local COL = {
     Bg       = Color3.fromRGB(15, 20, 28),
@@ -310,16 +311,46 @@ local COL = {
     Track    = Color3.fromRGB(38, 49, 66),
 }
 
+local function attachGui(gui)
+    if typeof(gethui) == "function" then
+        local ok, hui = pcall(gethui)
+        if ok and hui then
+            gui.Parent = hui
+            return
+        end
+    end
+    local okCore = pcall(function()
+        gui.Parent = CoreGui
+    end)
+    if not okCore or not gui.Parent then
+        local pg = player:FindFirstChildOfClass("PlayerGui") or player:WaitForChild("PlayerGui", 5)
+        if pg then
+            gui.Parent = pg
+        end
+    end
+end
+
 local screenGui = Instance.new("ScreenGui")
 screenGui.Name = "AirDiveUI"
 screenGui.ResetOnSpawn = false
+screenGui.DisplayOrder = 999999
 screenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
 screenGui.IgnoreGuiInset = true
-screenGui.Parent = player:WaitForChild("PlayerGui")
+screenGui.Enabled = true
+attachGui(screenGui)
+
+local function getViewportSize()
+    local cam = Workspace.CurrentCamera
+    if cam and cam.ViewportSize.X > 0 and cam.ViewportSize.Y > 0 then
+        return cam.ViewportSize
+    end
+    return Vector2.new(1280, 720)
+end
 
 local function getScale()
-    local vp = Workspace.CurrentCamera.ViewportSize
-    return math.clamp(vp.X / 1150, 0.85, 1.2)
+    local vp = getViewportSize()
+    local minDim = math.min(vp.X, vp.Y)
+    return math.clamp(minDim / 680, 0.75, 1.25)
 end
 
 local baseW, baseH = 290, 315
@@ -330,14 +361,16 @@ local frameH = math.floor(baseH * scale)
 -- ═══════════ MAIN FRAME ═══════════
 local mainFrame = Instance.new("Frame")
 mainFrame.Name = "MainFrame"
+mainFrame.AnchorPoint = Vector2.new(0.5, 0.5)
 mainFrame.Size = UDim2.new(0, frameW, 0, frameH)
-mainFrame.Position = UDim2.new(0.5, -frameW/2, 0.5, -frameH/2)
+mainFrame.Position = UDim2.new(0.5, 0, 0.5, 0)
 mainFrame.BackgroundColor3 = COL.Bg
 mainFrame.BackgroundTransparency = 0.02
 mainFrame.BorderSizePixel = 0
 mainFrame.Active = true
 mainFrame.Draggable = true
-mainFrame.ClipsDescendants = true
+mainFrame.ClipsDescendants = false
+mainFrame.Visible = true
 mainFrame.Parent = screenGui
 
 local mainCorner = Instance.new("UICorner")
@@ -862,17 +895,29 @@ task.spawn(function()
 end)
 
 -- ═══════════ RESIZE HANDLER ═══════════
-local function onViewportChanged()
+local function applyViewportScale()
     local newScale = getScale()
-    if math.abs(newScale - scale) > 0.05 then
+    if math.abs(newScale - scale) > 0.02 then
         scale = newScale
         local newW = math.floor(baseW * scale)
         local newH = math.floor(baseH * scale)
         mainFrame.Size = UDim2.new(0, newW, 0, newH)
-        mainFrame.Position = UDim2.new(0.5, -newW/2, 0.5, -newH/2)
+        mainFrame.Position = UDim2.new(0.5, 0, 0.5, 0)
     end
 end
-Workspace.CurrentCamera:GetPropertyChangedSignal("ViewportSize"):Connect(onViewportChanged)
+
+local camConn
+local function bindCameraResize()
+    if camConn then camConn:Disconnect() camConn = nil end
+    local cam = Workspace.CurrentCamera
+    if cam then
+        camConn = cam:GetPropertyChangedSignal("ViewportSize"):Connect(applyViewportScale)
+    end
+    applyViewportScale()
+end
+
+bindCameraResize()
+Workspace:GetPropertyChangedSignal("CurrentCamera"):Connect(bindCameraResize)
 
 -- ═══════════ LIFECYCLE ═══════════
 local function setupCharacter(char)
@@ -906,10 +951,11 @@ game:BindToClose(function() saveConfig() end)
 
 screenGui.Destroying:Connect(function()
     if _G.AirDiveInstance == screenGui then _G.AirDiveInstance = nil end
+    if camConn then camConn:Disconnect() end
     if heartbeatConn then heartbeatConn:Disconnect() end
     if bodyVelocity then bodyVelocity:Destroy() end
     Workspace.Gravity = config.OriginalGravity
     saveConfig()
 end)
 
-print("[AIR DIVE v22.2] Loaded | Clean UI")
+print("[AIR DIVE v22.3] Loaded | Universal Display")
