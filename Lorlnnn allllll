@@ -1,1 +1,915 @@
+--[[
+    AIR DIVE v22.2 (Refined & Clean)
+    ─────────────────────────────────────────────
+    ✦ تصميم محسّن وأكثر وضوحاً مع خطوط أكبر
+    ✦ إزالة كاملة للإيموجيات
+    ✦ زر إغلاق بحرف X فقط بدون إطار إضافي
+    ─────────────────────────────────────────────
+]]
 
+if _G.AirDiveInstance then
+    pcall(function() _G.AirDiveInstance:Destroy() end)
+    _G.AirDiveInstance = nil
+end
+
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local Workspace = game:GetService("Workspace")
+local HttpService = game:GetService("HttpService")
+
+local player = Players.LocalPlayer
+
+-- ============================================================
+-- SAVE SYSTEM
+-- ============================================================
+local SAVE_FILE = "AirDive_Config_v3.json"
+local OLD_FILES = {
+    "AirDiveConfig.json",
+    "AirDiveConfig_v2.json",
+}
+
+local HAS_FS = (typeof(isfile) == "function"
+                and typeof(writefile) == "function"
+                and typeof(readfile) == "function")
+
+if HAS_FS then
+    for _, oldFile in ipairs(OLD_FILES) do
+        pcall(function()
+            if isfile(oldFile) then
+                delfile(oldFile)
+            end
+        end)
+    end
+end
+
+local function safeLoad()
+    if not HAS_FS then return {} end
+    local ok, result = pcall(function()
+        if not isfile(SAVE_FILE) then return {} end
+        local raw = readfile(SAVE_FILE)
+        if not raw or raw == "" then return {} end
+        return HttpService:JSONDecode(raw)
+    end)
+    if ok and type(result) == "table" then return result end
+    return {}
+end
+
+local saved = safeLoad()
+
+-- ============================================================
+-- CONFIG
+-- ============================================================
+local config = {
+    DragPower = 180,
+    MasterEnabled = true,
+    HoldMode = false,
+    Cooldown = 2,
+    ClickGap = 0.25,
+    OriginalGravity = Workspace.Gravity,
+    DiveKey = Enum.KeyCode.U,
+}
+
+if type(saved.DragPower) == "number" then
+    config.DragPower = math.clamp(math.floor(saved.DragPower), 20, 500)
+end
+if type(saved.MasterEnabled) == "boolean" then config.MasterEnabled = saved.MasterEnabled end
+if type(saved.HoldMode) == "boolean" then config.HoldMode = saved.HoldMode end
+if type(saved.Cooldown) == "number" then
+    config.Cooldown = math.clamp(saved.Cooldown, 0, 10)
+end
+if type(saved.ClickGap) == "number" then
+    config.ClickGap = math.clamp(saved.ClickGap, 0.05, 1)
+end
+if type(saved.DiveKeyName) == "string" then
+    local ok, key = pcall(function() return Enum.KeyCode[saved.DiveKeyName] end)
+    if ok and key then config.DiveKey = key end
+end
+
+local lastSavedJSON = ""
+local function saveConfig()
+    if not HAS_FS then return false end
+    local data = {
+        DragPower = config.DragPower,
+        MasterEnabled = config.MasterEnabled,
+        HoldMode = config.HoldMode,
+        Cooldown = config.Cooldown,
+        ClickGap = config.ClickGap,
+        DiveKeyName = config.DiveKey and config.DiveKey.Name or "U",
+    }
+    local okEnc, json = pcall(function() return HttpService:JSONEncode(data) end)
+    if not okEnc then return false end
+    if json == lastSavedJSON then return true end
+    local okW = pcall(function() writefile(SAVE_FILE, json) end)
+    if okW then
+        lastSavedJSON = json
+        return true
+    end
+    return false
+end
+
+if HAS_FS then saveConfig() end
+
+-- ============================================================
+-- STATE
+-- ============================================================
+local character, humanoid, rootPart
+local bodyVelocity
+local isDiving = false
+local isHolding = false
+local isCapturing = false
+local cooldownEndTime = 0
+local lastTriggerTime = 0
+local diveStartYaw = nil
+local lastCameraYaw = nil
+local heartbeatConn
+local raycastParams = RaycastParams.new()
+raycastParams.FilterType = Enum.RaycastFilterType.Exclude
+
+local pendingSave = false
+local pendingSaveAt = 0
+local function scheduleSave(delay)
+    pendingSave = true
+    pendingSaveAt = os.clock() + (delay or 0.35)
+end
+
+-- ============================================================
+-- HELPERS
+-- ============================================================
+local function isAirborne()
+    if not humanoid or not rootPart or not rootPart.Parent then return false end
+    local state = humanoid:GetState()
+    if state == Enum.HumanoidStateType.Jumping then return true end
+    if state == Enum.HumanoidStateType.Freefall then return true end
+    if state == Enum.HumanoidStateType.Flying then return true end
+    if state == Enum.HumanoidStateType.Swimming then return true end
+    if humanoid.FloorMaterial == Enum.Material.Air then
+        local vel = rootPart.AssemblyLinearVelocity
+        if math.abs(vel.Y) > 0.5 then return true end
+    end
+    return false
+end
+
+local function isOnCooldown()
+    return os.clock() < cooldownEndTime
+end
+
+local function startCooldown()
+    if config.Cooldown > 0 then
+        cooldownEndTime = os.clock() + config.Cooldown
+    end
+end
+
+local function getYawFromVector(v)
+    return math.deg(math.atan2(v.X, v.Z))
+end
+local function getCameraYaw()
+    local cam = Workspace.CurrentCamera
+    if not cam then return 0 end
+    return getYawFromVector(cam.CFrame.LookVector)
+end
+local function angleDifference(a, b)
+    return math.abs((a - b + 180) % 360 - 180)
+end
+
+local function computeAdaptiveGravity()
+    if not rootPart then return 0.4 end
+    local speed = rootPart.AssemblyLinearVelocity.Magnitude
+    local height = rootPart.Position.Y
+    local sf = math.clamp(speed / 200, 0, 1)
+    local hf = math.clamp(height / 500, 0, 1)
+    return math.clamp(0.55 - sf * 0.25 - hf * 0.15, 0.15, 0.55)
+end
+local function computeAdaptiveFallSpeed()
+    if not rootPart then return 40 end
+    local speed = rootPart.AssemblyLinearVelocity.Magnitude
+    local height = rootPart.Position.Y
+    local sf = math.clamp(speed / 200, 0, 1)
+    local hf = math.clamp(height / 500, 0, 1)
+    return math.clamp(60 - sf * 30 - hf * 10, 20, 60)
+end
+local function computeAdaptiveTurnThreshold(angularSpeed)
+    return math.clamp(15 - math.clamp(angularSpeed / 20, 0, 10), 5, 15)
+end
+
+-- ============================================================
+-- DIVE LOGIC
+-- ============================================================
+local function stopDive()
+    if not isDiving and not bodyVelocity then return end
+    isDiving = false
+    diveStartYaw = nil
+    lastCameraYaw = nil
+    if bodyVelocity then bodyVelocity:Destroy() bodyVelocity = nil end
+    if heartbeatConn then heartbeatConn:Disconnect() heartbeatConn = nil end
+    Workspace.Gravity = config.OriginalGravity
+    if updateStatusLabel then updateStatusLabel() end
+end
+
+local function getDirection()
+    local cam = Workspace.CurrentCamera
+    if cam then
+        local look = cam.CFrame.LookVector
+        local flat = Vector3.new(look.X, 0, look.Z)
+        if flat.Magnitude > 0.01 then return flat.Unit end
+    end
+    return Vector3.zero
+end
+
+local function clampFallSpeed(yVel, maxFall)
+    if yVel < -maxFall then return -maxFall end
+    return yVel
+end
+
+local function startDive(ignoreCooldown)
+    if isDiving or not rootPart or not humanoid then return end
+    if not config.MasterEnabled then return end
+    if not isAirborne() then return end
+    if not ignoreCooldown and isOnCooldown() then return end
+    isDiving = true
+
+    diveStartYaw = getCameraYaw()
+    lastCameraYaw = diveStartYaw
+    Workspace.Gravity = config.OriginalGravity * 0.4
+
+    bodyVelocity = Instance.new("BodyVelocity")
+    bodyVelocity.Name = "AirDiveBV"
+    bodyVelocity.MaxForce = Vector3.new(1e6, 0, 1e6)
+    bodyVelocity.P = 20000
+    bodyVelocity.Parent = rootPart
+
+    local dir = getDirection()
+    if dir.Magnitude < 0.01 then stopDive() return end
+    local v0 = rootPart.AssemblyLinearVelocity
+    bodyVelocity.Velocity = Vector3.new(
+        dir.X * config.DragPower,
+        clampFallSpeed(v0.Y, 40),
+        dir.Z * config.DragPower
+    )
+
+    if updateStatusLabel then updateStatusLabel() end
+
+    heartbeatConn = RunService.Heartbeat:Connect(function(dt)
+        if not isDiving or not rootPart or not rootPart.Parent then
+            stopDive() return
+        end
+        if config.HoldMode and not isHolding then
+            stopDive() startCooldown() return
+        end
+        if not isAirborne() then
+            stopDive() startCooldown() return
+        end
+
+        local currentYaw = getCameraYaw()
+        local yawSpeed = 0
+        if lastCameraYaw and dt > 0 then
+            yawSpeed = angleDifference(currentYaw, lastCameraYaw) / dt
+        end
+        lastCameraYaw = currentYaw
+
+        if diveStartYaw then
+            if angleDifference(currentYaw, diveStartYaw) > computeAdaptiveTurnThreshold(yawSpeed) then
+                stopDive() startCooldown() return
+            end
+        end
+
+        if humanoid.MoveDirection.Magnitude > 0.1 then
+            stopDive() startCooldown() return
+        end
+
+        Workspace.Gravity = config.OriginalGravity * computeAdaptiveGravity()
+        local adaptiveFall = computeAdaptiveFallSpeed()
+
+        local dir2 = getDirection()
+        if dir2.Magnitude < 0.01 then
+            stopDive() startCooldown() return
+        end
+
+        local v = rootPart.AssemblyLinearVelocity
+        bodyVelocity.Velocity = Vector3.new(
+            dir2.X * config.DragPower,
+            clampFallSpeed(v.Y, adaptiveFall),
+            dir2.Z * config.DragPower
+        )
+    end)
+end
+
+-- ============================================================
+-- UI — تصميم محسّن، خطوط أكبر، بدون إيموجيات، زر X نقي
+-- ============================================================
+local COL = {
+    Bg       = Color3.fromRGB(15, 20, 28),
+    Panel    = Color3.fromRGB(25, 33, 46),
+    PanelHi  = Color3.fromRGB(34, 45, 62),
+    Border   = Color3.fromRGB(52, 68, 92),
+    Accent   = Color3.fromRGB(56, 189, 248),
+    Text     = Color3.fromRGB(244, 247, 251),
+    TextDim  = Color3.fromRGB(156, 173, 198),
+    Warn     = Color3.fromRGB(251, 191, 36),
+    Success  = Color3.fromRGB(52, 211, 153),
+    Track    = Color3.fromRGB(38, 49, 66),
+}
+
+local screenGui = Instance.new("ScreenGui")
+screenGui.Name = "AirDiveUI"
+screenGui.ResetOnSpawn = false
+screenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+screenGui.IgnoreGuiInset = true
+screenGui.Parent = player:WaitForChild("PlayerGui")
+
+local function getScale()
+    local vp = Workspace.CurrentCamera.ViewportSize
+    return math.clamp(vp.X / 1150, 0.85, 1.2)
+end
+
+local baseW, baseH = 290, 315
+local scale = getScale()
+local frameW = math.floor(baseW * scale)
+local frameH = math.floor(baseH * scale)
+
+-- ═══════════ MAIN FRAME ═══════════
+local mainFrame = Instance.new("Frame")
+mainFrame.Name = "MainFrame"
+mainFrame.Size = UDim2.new(0, frameW, 0, frameH)
+mainFrame.Position = UDim2.new(0.5, -frameW/2, 0.5, -frameH/2)
+mainFrame.BackgroundColor3 = COL.Bg
+mainFrame.BackgroundTransparency = 0.02
+mainFrame.BorderSizePixel = 0
+mainFrame.Active = true
+mainFrame.Draggable = true
+mainFrame.ClipsDescendants = true
+mainFrame.Parent = screenGui
+
+local mainCorner = Instance.new("UICorner")
+mainCorner.CornerRadius = UDim.new(0, 14)
+mainCorner.Parent = mainFrame
+
+local mainStroke = Instance.new("UIStroke")
+mainStroke.Color = COL.Border
+mainStroke.Thickness = 1.4
+mainStroke.Parent = mainFrame
+
+-- ═══════════ HEADER ═══════════
+local header = Instance.new("Frame")
+header.Size = UDim2.new(1, 0, 0, 50)
+header.BackgroundTransparency = 1
+header.Parent = mainFrame
+
+local titleLabel = Instance.new("TextLabel")
+titleLabel.Size = UDim2.new(1, -54, 0, 24)
+titleLabel.Position = UDim2.new(0, 14, 0, 7)
+titleLabel.BackgroundTransparency = 1
+titleLabel.Text = "AIR DIVE"
+titleLabel.TextColor3 = COL.Accent
+titleLabel.Font = Enum.Font.GothamBold
+titleLabel.TextSize = math.floor(18 * scale)
+titleLabel.TextXAlignment = Enum.TextXAlignment.Left
+titleLabel.Parent = header
+
+local statusLabel = Instance.new("TextLabel")
+statusLabel.Size = UDim2.new(1, -54, 0, 16)
+statusLabel.Position = UDim2.new(0, 14, 0, 30)
+statusLabel.BackgroundTransparency = 1
+statusLabel.Text = "READY"
+statusLabel.TextColor3 = COL.TextDim
+statusLabel.Font = Enum.Font.GothamMedium
+statusLabel.TextSize = math.floor(12 * scale)
+statusLabel.TextXAlignment = Enum.TextXAlignment.Left
+statusLabel.Parent = header
+
+-- زر إغلاق بحرف X فقط بدون مربع إضافي
+local closeBtn = Instance.new("TextButton")
+closeBtn.Size = UDim2.new(0, 28, 0, 28)
+closeBtn.Position = UDim2.new(1, -38, 0, 11)
+closeBtn.BackgroundTransparency = 1
+closeBtn.BorderSizePixel = 0
+closeBtn.Text = "X"
+closeBtn.TextColor3 = COL.TextDim
+closeBtn.Font = Enum.Font.GothamBold
+closeBtn.TextSize = math.floor(17 * scale)
+closeBtn.AutoButtonColor = false
+closeBtn.Parent = header
+
+closeBtn.MouseEnter:Connect(function()
+    closeBtn.TextColor3 = COL.Text
+end)
+closeBtn.MouseLeave:Connect(function()
+    closeBtn.TextColor3 = COL.TextDim
+end)
+closeBtn.MouseButton1Click:Connect(function()
+    screenGui.Enabled = false
+end)
+
+local divider = Instance.new("Frame")
+divider.Size = UDim2.new(1, -28, 0, 1)
+divider.Position = UDim2.new(0, 14, 0, 50)
+divider.BackgroundColor3 = COL.Border
+divider.BorderSizePixel = 0
+divider.Parent = mainFrame
+
+-- ═══════════ TABS ═══════════
+local tabBar = Instance.new("Frame")
+tabBar.Size = UDim2.new(1, -28, 0, 34)
+tabBar.Position = UDim2.new(0, 14, 0, 58)
+tabBar.BackgroundColor3 = COL.Panel
+tabBar.BorderSizePixel = 0
+tabBar.Parent = mainFrame
+local tbCorner = Instance.new("UICorner")
+tbCorner.CornerRadius = UDim.new(0, 9)
+tbCorner.Parent = tabBar
+local tbStroke = Instance.new("UIStroke")
+tbStroke.Color = COL.Border
+tbStroke.Thickness = 1
+tbStroke.Parent = tabBar
+
+local function makeTab(text, xPos)
+    local btn = Instance.new("TextButton")
+    btn.Size = UDim2.new(0.5, -4, 1, -6)
+    btn.Position = UDim2.new(xPos, xPos == 0 and 3 or 1, 0, 3)
+    btn.BackgroundColor3 = COL.Accent
+    btn.BackgroundTransparency = 1
+    btn.BorderSizePixel = 0
+    btn.Text = text
+    btn.TextColor3 = COL.TextDim
+    btn.Font = Enum.Font.GothamBold
+    btn.TextSize = math.floor(13 * scale)
+    btn.AutoButtonColor = false
+    btn.Parent = tabBar
+    local c = Instance.new("UICorner")
+    c.CornerRadius = UDim.new(0, 7)
+    c.Parent = btn
+    return btn
+end
+
+local tabMain = makeTab("التحكم", 0)
+local tabSettings = makeTab("الإعدادات", 0.5)
+
+-- ═══════════ CONTENT ═══════════
+local content = Instance.new("Frame")
+content.Size = UDim2.new(1, -28, 1, -104)
+content.Position = UDim2.new(0, 14, 0, 98)
+content.BackgroundTransparency = 1
+content.Parent = mainFrame
+
+-- ───── MAIN PAGE ─────
+local mainPage = Instance.new("Frame")
+mainPage.Size = UDim2.new(1, 0, 1, 0)
+mainPage.BackgroundTransparency = 1
+mainPage.Parent = content
+
+local function makeButton(parent, y, text, color)
+    local btn = Instance.new("TextButton")
+    btn.Size = UDim2.new(1, 0, 0, 36)
+    btn.Position = UDim2.new(0, 0, 0, y)
+    btn.BackgroundColor3 = COL.Panel
+    btn.Text = text
+    btn.TextColor3 = color or COL.Text
+    btn.Font = Enum.Font.GothamBold
+    btn.TextSize = math.floor(13 * scale)
+    btn.AutoButtonColor = false
+    btn.Parent = parent
+    local c = Instance.new("UICorner")
+    c.CornerRadius = UDim.new(0, 9)
+    c.Parent = btn
+    local s = Instance.new("UIStroke")
+    s.Color = COL.Border
+    s.Thickness = 1
+    s.Parent = btn
+    btn.MouseEnter:Connect(function()
+        btn.BackgroundColor3 = COL.PanelHi
+    end)
+    btn.MouseLeave:Connect(function()
+        btn.BackgroundColor3 = COL.Panel
+    end)
+    return btn
+end
+
+local holdBtn = makeButton(mainPage, 0, "Hold: OFF")
+holdBtn.MouseButton1Click:Connect(function()
+    config.HoldMode = not config.HoldMode
+    if config.HoldMode then
+        holdBtn.Text = "Hold: ON"
+        holdBtn.TextColor3 = COL.Accent
+    else
+        holdBtn.Text = "Hold: OFF"
+        holdBtn.TextColor3 = COL.Text
+    end
+    saveConfig()
+end)
+
+local keyBtn = makeButton(mainPage, 42, "Key: " .. config.DiveKey.Name .. "  (اضغط للتسجيل)")
+keyBtn.MouseButton1Click:Connect(function()
+    isCapturing = true
+    if updateStatusLabel then updateStatusLabel() end
+end)
+
+-- DRAG
+local dragTitle = Instance.new("TextLabel")
+dragTitle.Size = UDim2.new(1, 0, 0, 16)
+dragTitle.Position = UDim2.new(0, 0, 0, 86)
+dragTitle.BackgroundTransparency = 1
+dragTitle.Text = "DRAG POWER"
+dragTitle.TextColor3 = COL.TextDim
+dragTitle.Font = Enum.Font.GothamBold
+dragTitle.TextSize = math.floor(11.5 * scale)
+dragTitle.TextXAlignment = Enum.TextXAlignment.Left
+dragTitle.Parent = mainPage
+
+local dragValue = Instance.new("TextLabel")
+dragValue.Size = UDim2.new(1, 0, 0, 16)
+dragValue.Position = UDim2.new(0, 0, 0, 86)
+dragValue.BackgroundTransparency = 1
+dragValue.Text = tostring(config.DragPower)
+dragValue.TextColor3 = COL.Accent
+dragValue.Font = Enum.Font.GothamBold
+dragValue.TextSize = math.floor(12.5 * scale)
+dragValue.TextXAlignment = Enum.TextXAlignment.Right
+dragValue.Parent = mainPage
+
+local dragTrack = Instance.new("Frame")
+dragTrack.Size = UDim2.new(1, 0, 0, 8)
+dragTrack.Position = UDim2.new(0, 0, 0, 106)
+dragTrack.BackgroundColor3 = COL.Track
+dragTrack.BorderSizePixel = 0
+dragTrack.Parent = mainPage
+local dtc = Instance.new("UICorner")
+dtc.CornerRadius = UDim.new(1, 0)
+dtc.Parent = dragTrack
+
+local minDrag, maxDrag = 20, 500
+local dragRatio = (config.DragPower - minDrag) / (maxDrag - minDrag)
+
+local dragFill = Instance.new("Frame")
+dragFill.Size = UDim2.new(dragRatio, 0, 1, 0)
+dragFill.BackgroundColor3 = COL.Accent
+dragFill.BorderSizePixel = 0
+dragFill.Parent = dragTrack
+local dfc = Instance.new("UICorner")
+dfc.CornerRadius = UDim.new(1, 0)
+dfc.Parent = dragFill
+
+local dragKnob = Instance.new("Frame")
+dragKnob.Size = UDim2.new(0, 16, 0, 16)
+dragKnob.Position = UDim2.new(dragRatio, -8, 0.5, -8)
+dragKnob.BackgroundColor3 = COL.Text
+dragKnob.Parent = dragTrack
+local dkc = Instance.new("UICorner")
+dkc.CornerRadius = UDim.new(1, 0)
+dkc.Parent = dragKnob
+local dks = Instance.new("UIStroke")
+dks.Color = COL.Accent
+dks.Thickness = 2
+dks.Parent = dragKnob
+
+-- HINTS
+local hintBox = Instance.new("Frame")
+hintBox.Size = UDim2.new(1, 0, 0, 54)
+hintBox.Position = UDim2.new(0, 0, 0, 126)
+hintBox.BackgroundColor3 = COL.Panel
+hintBox.BackgroundTransparency = 0.25
+hintBox.BorderSizePixel = 0
+hintBox.Parent = mainPage
+local hbc = Instance.new("UICorner")
+hbc.CornerRadius = UDim.new(0, 9)
+hbc.Parent = hintBox
+local hbs = Instance.new("UIStroke")
+hbs.Color = COL.Border
+hbs.Thickness = 1
+hbs.Transparency = 0.35
+hbs.Parent = hintBox
+
+local hintText = Instance.new("TextLabel")
+hintText.Size = UDim2.new(1, -18, 1, -8)
+hintText.Position = UDim2.new(0, 9, 0, 4)
+hintText.BackgroundTransparency = 1
+hintText.Text = "O  :  تعطيل أو تفعيل النظام\nP  :  إخفاء أو إظهار الواجهة"
+hintText.TextColor3 = COL.TextDim
+hintText.Font = Enum.Font.GothamMedium
+hintText.TextSize = math.floor(11.5 * scale)
+hintText.TextXAlignment = Enum.TextXAlignment.Left
+hintText.TextYAlignment = Enum.TextYAlignment.Center
+hintText.Parent = hintBox
+
+-- ───── SETTINGS PAGE ─────
+local settingsPage = Instance.new("Frame")
+settingsPage.Size = UDim2.new(1, 0, 1, 0)
+settingsPage.BackgroundTransparency = 1
+settingsPage.Visible = false
+settingsPage.Parent = content
+
+local function makeSlider(parent, y, title, minV, maxV, initV, fmt, color)
+    local t = Instance.new("TextLabel")
+    t.Size = UDim2.new(1, 0, 0, 16)
+    t.Position = UDim2.new(0, 0, 0, y)
+    t.BackgroundTransparency = 1
+    t.Text = title
+    t.TextColor3 = COL.TextDim
+    t.Font = Enum.Font.GothamBold
+    t.TextSize = math.floor(11.5 * scale)
+    t.TextXAlignment = Enum.TextXAlignment.Left
+    t.Parent = parent
+
+    local v = Instance.new("TextLabel")
+    v.Size = UDim2.new(1, 0, 0, 16)
+    v.Position = UDim2.new(0, 0, 0, y)
+    v.BackgroundTransparency = 1
+    v.Text = fmt(initV)
+    v.TextColor3 = color
+    v.Font = Enum.Font.GothamBold
+    v.TextSize = math.floor(12.5 * scale)
+    v.TextXAlignment = Enum.TextXAlignment.Right
+    v.Parent = parent
+
+    local track = Instance.new("Frame")
+    track.Size = UDim2.new(1, 0, 0, 8)
+    track.Position = UDim2.new(0, 0, 0, y + 20)
+    track.BackgroundColor3 = COL.Track
+    track.BorderSizePixel = 0
+    track.Parent = parent
+    local tc = Instance.new("UICorner")
+    tc.CornerRadius = UDim.new(1, 0)
+    tc.Parent = track
+
+    local ratio = (initV - minV) / (maxV - minV)
+    local fill = Instance.new("Frame")
+    fill.Size = UDim2.new(ratio, 0, 1, 0)
+    fill.BackgroundColor3 = color
+    fill.BorderSizePixel = 0
+    fill.Parent = track
+    local fc = Instance.new("UICorner")
+    fc.CornerRadius = UDim.new(1, 0)
+    fc.Parent = fill
+
+    local knob = Instance.new("Frame")
+    knob.Size = UDim2.new(0, 16, 0, 16)
+    knob.Position = UDim2.new(ratio, -8, 0.5, -8)
+    knob.BackgroundColor3 = COL.Text
+    knob.Parent = track
+    local kc = Instance.new("UICorner")
+    kc.CornerRadius = UDim.new(1, 0)
+    kc.Parent = knob
+    local ks = Instance.new("UIStroke")
+    ks.Color = color
+    ks.Thickness = 2
+    ks.Parent = knob
+
+    return { track = track, fill = fill, knob = knob, value = v }
+end
+
+local cdUI = makeSlider(settingsPage, 6, "COOLDOWN (ثانية)", 0, 10, config.Cooldown,
+    function(v) return string.format("%.1fs", v) end, COL.Accent)
+local cgUI = makeSlider(settingsPage, 56, "CLICK GAP", 0.05, 1, config.ClickGap,
+    function(v) return string.format("%.2fs", v) end, COL.Success)
+
+local saveBox = Instance.new("Frame")
+saveBox.Size = UDim2.new(1, 0, 0, 32)
+saveBox.Position = UDim2.new(0, 0, 0, 110)
+saveBox.BackgroundColor3 = COL.Panel
+saveBox.BackgroundTransparency = 0.25
+saveBox.BorderSizePixel = 0
+saveBox.Parent = settingsPage
+local sbc = Instance.new("UICorner")
+sbc.CornerRadius = UDim.new(0, 8)
+sbc.Parent = saveBox
+local sbs = Instance.new("UIStroke")
+sbs.Color = COL.Border
+sbs.Thickness = 1
+sbs.Transparency = 0.35
+sbs.Parent = saveBox
+
+local saveIndicator = Instance.new("TextLabel")
+saveIndicator.Size = UDim2.new(1, -12, 1, 0)
+saveIndicator.Position = UDim2.new(0, 6, 0, 0)
+saveIndicator.BackgroundTransparency = 1
+saveIndicator.Text = "الحفظ التلقائي مفعّل"
+saveIndicator.TextColor3 = COL.Success
+saveIndicator.Font = Enum.Font.GothamBold
+saveIndicator.TextSize = math.floor(12 * scale)
+saveIndicator.Parent = saveBox
+
+-- ═══════════ TAB SWITCH ═══════════
+local function setTab(name)
+    if name == "main" then
+        mainPage.Visible = true
+        settingsPage.Visible = false
+        tabMain.BackgroundTransparency = 0
+        tabMain.TextColor3 = COL.Bg
+        tabSettings.BackgroundTransparency = 1
+        tabSettings.TextColor3 = COL.TextDim
+    else
+        mainPage.Visible = false
+        settingsPage.Visible = true
+        tabSettings.BackgroundTransparency = 0
+        tabSettings.TextColor3 = COL.Bg
+        tabMain.BackgroundTransparency = 1
+        tabMain.TextColor3 = COL.TextDim
+    end
+end
+tabMain.MouseButton1Click:Connect(function() setTab("main") end)
+tabSettings.MouseButton1Click:Connect(function() setTab("settings") end)
+setTab("main")
+
+-- ═══════════ STATUS ═══════════
+function updateStatusLabel()
+    if not statusLabel then return end
+    if isCapturing then
+        statusLabel.Text = "اضغط أي زر من الكيبورد"
+        statusLabel.TextColor3 = COL.Warn
+    elseif not config.MasterEnabled then
+        statusLabel.Text = "معطّل (O)"
+        statusLabel.TextColor3 = COL.TextDim
+    elseif isDiving then
+        statusLabel.Text = "اندفاع نشط"
+        statusLabel.TextColor3 = COL.Accent
+    elseif isOnCooldown() then
+        statusLabel.Text = string.format("انتظار %.1fs", cooldownEndTime - os.clock())
+        statusLabel.TextColor3 = COL.Warn
+    else
+        statusLabel.Text = "جاهز [" .. config.DiveKey.Name .. "]"
+        statusLabel.TextColor3 = COL.Success
+    end
+end
+
+-- ═══════════ SLIDER DRAG ═══════════
+local function bindSlider(ui, minV, maxV, getSet, fmt, step)
+    local dragging = false
+    local function update(mx)
+        local absPos = ui.track.AbsolutePosition
+        local absSize = ui.track.AbsoluteSize
+        local r = math.clamp((mx - absPos.X) / absSize.X, 0, 1)
+        local rawV = minV + r * (maxV - minV)
+        local v
+        if step then
+            v = math.floor(rawV / step + 0.5) * step
+        else
+            v = rawV
+        end
+        getSet(v)
+        ui.fill.Size = UDim2.new(r, 0, 1, 0)
+        ui.knob.Position = UDim2.new(r, -8, 0.5, -8)
+        ui.value.Text = fmt(v)
+        scheduleSave()
+    end
+    ui.track.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1
+           or input.UserInputType == Enum.UserInputType.Touch then
+            dragging = true
+            update(input.Position.X)
+        end
+    end)
+    UserInputService.InputChanged:Connect(function(input)
+        if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement
+           or input.UserInputType == Enum.UserInputType.Touch) then
+            update(input.Position.X)
+        end
+    end)
+    UserInputService.InputEnded:Connect(function(input)
+        if (input.UserInputType == Enum.UserInputType.MouseButton1
+            or input.UserInputType == Enum.UserInputType.Touch) and dragging then
+            dragging = false
+            saveConfig()
+        end
+    end)
+end
+
+bindSlider({ track = dragTrack, fill = dragFill, knob = dragKnob, value = dragValue }, minDrag, maxDrag,
+    function(v) config.DragPower = math.floor(v) end,
+    function(v) return tostring(math.floor(v)) end)
+
+bindSlider(cdUI, 0, 10,
+    function(v) config.Cooldown = v end,
+    function(v) return string.format("%.1fs", v) end, 0.5)
+
+bindSlider(cgUI, 0.05, 1,
+    function(v) config.ClickGap = v end,
+    function(v) return string.format("%.2fs", v) end, 0.05)
+
+-- ═══════════ INPUT ═══════════
+UserInputService.InputBegan:Connect(function(input, gameProcessed)
+    if input.KeyCode == Enum.KeyCode.P then
+        screenGui.Enabled = not screenGui.Enabled
+        return
+    end
+    if input.KeyCode == Enum.KeyCode.O then
+        config.MasterEnabled = not config.MasterEnabled
+        if not config.MasterEnabled then stopDive() end
+        updateStatusLabel()
+        saveConfig()
+        return
+    end
+
+    if isCapturing then
+        if input.UserInputType == Enum.UserInputType.Keyboard then
+            if input.KeyCode ~= Enum.KeyCode.P and input.KeyCode ~= Enum.KeyCode.O then
+                config.DiveKey = input.KeyCode
+                isCapturing = false
+                updateStatusLabel()
+                keyBtn.Text = "Key: " .. config.DiveKey.Name .. "  (اضغط للتسجيل)"
+                saveConfig()
+            end
+        end
+        return
+    end
+
+    if gameProcessed then return end
+
+    if input.KeyCode == config.DiveKey then
+        if not isAirborne() then
+            task.wait(0.1)
+            if not isAirborne() then return end
+        end
+        local now = os.clock()
+        if now - lastTriggerTime < config.ClickGap then return end
+        lastTriggerTime = now
+        isHolding = true
+        if not config.MasterEnabled then return end
+        if isDiving then
+            stopDive()
+            startCooldown()
+        else
+            startDive(config.HoldMode)
+        end
+    end
+end)
+
+UserInputService.InputEnded:Connect(function(input)
+    if input.KeyCode == config.DiveKey then
+        if not isHolding then return end
+        isHolding = false
+        if config.HoldMode and isDiving then
+            stopDive()
+            startCooldown()
+        end
+    end
+end)
+
+-- ═══════════ AUTO-SAVE LOOP ═══════════
+task.spawn(function()
+    while true do
+        task.wait(0.25)
+        if pendingSave and os.clock() >= pendingSaveAt then
+            pendingSave = false
+            if saveConfig() then
+                saveIndicator.Text = "تم الحفظ"
+                task.delay(1.5, function()
+                    if saveIndicator then
+                        saveIndicator.Text = "الحفظ التلقائي مفعّل"
+                    end
+                end)
+            end
+        end
+    end
+end)
+
+-- ═══════════ RESIZE HANDLER ═══════════
+local function onViewportChanged()
+    local newScale = getScale()
+    if math.abs(newScale - scale) > 0.05 then
+        scale = newScale
+        local newW = math.floor(baseW * scale)
+        local newH = math.floor(baseH * scale)
+        mainFrame.Size = UDim2.new(0, newW, 0, newH)
+        mainFrame.Position = UDim2.new(0.5, -newW/2, 0.5, -newH/2)
+    end
+end
+Workspace.CurrentCamera:GetPropertyChangedSignal("ViewportSize"):Connect(onViewportChanged)
+
+-- ═══════════ LIFECYCLE ═══════════
+local function setupCharacter(char)
+    character = char
+    humanoid = char:WaitForChild("Humanoid")
+    rootPart = char:WaitForChild("HumanoidRootPart")
+    raycastParams.FilterDescendantsInstances = {char}
+    isDiving = false
+    isHolding = false
+    diveStartYaw = nil
+    lastCameraYaw = nil
+    if bodyVelocity then bodyVelocity:Destroy() bodyVelocity = nil end
+    Workspace.Gravity = config.OriginalGravity
+    char.AncestryChanged:Connect(function()
+        if not char:IsDescendantOf(Workspace) then stopDive() end
+    end)
+end
+
+if player.Character then setupCharacter(player.Character) end
+player.CharacterAdded:Connect(setupCharacter)
+
+if config.HoldMode then
+    holdBtn.Text = "Hold: ON"
+    holdBtn.TextColor3 = COL.Accent
+end
+updateStatusLabel()
+
+_G.AirDiveInstance = screenGui
+
+game:BindToClose(function() saveConfig() end)
+
+screenGui.Destroying:Connect(function()
+    if _G.AirDiveInstance == screenGui then _G.AirDiveInstance = nil end
+    if heartbeatConn then heartbeatConn:Disconnect() end
+    if bodyVelocity then bodyVelocity:Destroy() end
+    Workspace.Gravity = config.OriginalGravity
+    saveConfig()
+end)
+
+print("[AIR DIVE v22.2] Loaded | Clean UI")
