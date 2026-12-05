@@ -1,6 +1,4 @@
 
-
-
 if _G.AirDiveInstance then
     pcall(function() _G.AirDiveInstance:Destroy() end)
     _G.AirDiveInstance = nil
