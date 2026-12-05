@@ -2,7 +2,7 @@
     ╔══════════════════════════════════════════════════════════╗
     ║        LORLN GRAPHICS  —  V5 PROFESSIONAL                 ║
     ║   Premium Design • Advanced Animations • Full Control    ║
-    ║   + Auto-Save + Draggable Button + Safe Init              ║
+    ║   + Auto-Save + Draggable Open Button                    ║
     ╚══════════════════════════════════════════════════════════╝
 --]]
 
@@ -17,8 +17,6 @@ local Player    = Players.LocalPlayer
 local PlayerGui = Player:WaitForChild("PlayerGui")
 local GUI_NAME  = "LORLN_GRAPHICS"
 local OLD = PlayerGui:FindFirstChild(GUI_NAME); if OLD then OLD:Destroy() end
-
-print("🔍 LORLN: بدء تشغيل السكربت")
 
 -- ═══════════════════════════════════════════════════════════
 --  حفظ الإعدادات الأصلية
@@ -41,8 +39,7 @@ local State = {
     Brightness = 2, Exposure = 0, ClockTime = 14,
     BloomIntensity = 0.25, SunIntensity = 0.12, DOFFocus = 0.15,
     BlurSize = 4, VignetteIntensity = 0.3, CAIntensity = 0.05,
-    Saturation = 0.08, Contrast = 0.12, TintColor = Color3.fromRGB(255,255,255),
-    BtnX = nil, BtnY = nil
+    Saturation = 0.08, Contrast = 0.12, TintColor = Color3.fromRGB(255,255,255)
 }
 
 -- ═══════════════════════════════════════════════════════════
@@ -194,21 +191,28 @@ local function Restore()
 end
 
 -- ═══════════════════════════════════════════════════════════
---  الحفظ التلقائي
+--  نظام الحفظ التلقائي
 -- ═══════════════════════════════════════════════════════════
 local SettingsStore = DataStoreService:GetDataStore("LORLN_Graphics_Settings_V1")
 
 local function SaveSettings()
     local dataToSave = {
-        Enabled = State.Enabled, Selected = State.Selected,
-        Bloom = State.Bloom, SunRays = State.SunRays,
-        Atmosphere = State.Atmosphere, Shadows = State.Shadows,
-        TimeLock = State.TimeLock, DepthOfField = State.DepthOfField,
-        Blur = State.Blur, Vignette = State.Vignette,
+        Enabled = State.Enabled,
+        Selected = State.Selected,
+        Bloom = State.Bloom,
+        SunRays = State.SunRays,
+        Atmosphere = State.Atmosphere,
+        Shadows = State.Shadows,
+        TimeLock = State.TimeLock,
+        DepthOfField = State.DepthOfField,
+        Blur = State.Blur,
+        Vignette = State.Vignette,
         ChromaticAberration = State.ChromaticAberration,
-        Brightness = State.Brightness, Exposure = State.Exposure,
-        ClockTime = State.ClockTime, Saturation = State.Saturation,
-        Contrast = State.Contrast, BtnX = State.BtnX, BtnY = State.BtnY,
+        Brightness = State.Brightness,
+        Exposure = State.Exposure,
+        ClockTime = State.ClockTime,
+        Saturation = State.Saturation,
+        Contrast = State.Contrast,
     }
     pcall(function()
         SettingsStore:SetAsync(Player.UserId, dataToSave)
@@ -221,7 +225,9 @@ local function LoadSettings()
     end)
     if ok and data then
         for k, v in pairs(data) do
-            if State[k] ~= nil then State[k] = v end
+            if State[k] ~= nil then
+                State[k] = v
+            end
         end
         return true
     end
@@ -284,7 +290,7 @@ local function Btn(p, txt, sz, pos, bg)
 end
 
 -- ═══════════════════════════════════════════════════════════
---  السحب
+--  ✅ سحب محسّن — يستخدم AbsolutePosition
 -- ═══════════════════════════════════════════════════════════
 local function MakeDraggable(obj, handle, onEnd)
     local dragging, moved = false, false
@@ -302,8 +308,10 @@ local function MakeDraggable(obj, handle, onEnd)
         if not dragging then return end
         if input.UserInputType ~= Enum.UserInputType.MouseMovement
             and input.UserInputType ~= Enum.UserInputType.Touch then return end
+
         local delta = input.Position - startInput
         if math.abs(delta.X) > 4 or math.abs(delta.Y) > 4 then moved = true end
+
         local cam = workspace.CurrentCamera; if not cam then return end
         local vp, sz = cam.ViewportSize, obj.AbsoluteSize
         local x = math.clamp(startAbs.X + delta.X, 0, math.max(0, vp.X - sz.X))
@@ -326,12 +334,6 @@ local function MakeDraggable(obj, handle, onEnd)
 end
 
 -- ═══════════════════════════════════════════════════════════
---  تحميل الإعدادات أولاً
--- ═══════════════════════════════════════════════════════════
-local hasSaved = LoadSettings()
-print("🔍 LORLN: hasSaved =", hasSaved)
-
--- ═══════════════════════════════════════════════════════════
 --  GUI
 -- ═══════════════════════════════════════════════════════════
 local GUI = Instance.new("ScreenGui")
@@ -343,7 +345,7 @@ GUI.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
 GUI.Parent = PlayerGui
 
 -- ═══════════════════════════════════════════════════════════
---  زر الفتح (يظهر مباشرة — بدون أنيميشن إخفاء)
+--  زر الفتح LOR (قابل للسحب)
 -- ═══════════════════════════════════════════════════════════
 local OpenButton = Instance.new("TextButton")
 OpenButton.Name = "LORLN"
@@ -351,11 +353,9 @@ OpenButton.Size = UDim2.fromOffset(72, 72)
 OpenButton.AnchorPoint = Vector2.new(0.5, 0)
 OpenButton.Position = UDim2.new(0.5, 0, 0, 16)
 OpenButton.BackgroundColor3 = Color3.fromRGB(10, 10, 14)
-OpenButton.BackgroundTransparency = 0
 OpenButton.Text = ""
 OpenButton.AutoButtonColor = false
 OpenButton.ClipsDescendants = true
-OpenButton.Visible = true
 OpenButton.ZIndex = 50
 OpenButton.Parent = GUI
 Corner(OpenButton, 36)
@@ -365,10 +365,10 @@ local OBGrad = Grad(OpenButton, Color3.fromRGB(45,45,55), Color3.fromRGB(8,8,12)
 
 local Logo = Label(OpenButton, "LOR", UDim2.fromScale(1,1), UDim2.fromScale(0,0), 19)
 Logo.Font = Enum.Font.GothamBlack
-Logo.TextTransparency = 0
 Logo.ZIndex = 2
 local LogoGrad = Grad(Logo, Color3.fromRGB(255,255,255), T.ACCENT_GLOW, 90)
 
+-- ✨ تأثير توهج داخلي خفيف
 local GlowRing = Instance.new("Frame")
 GlowRing.Size = UDim2.fromScale(1.4, 1.4)
 GlowRing.AnchorPoint = Vector2.new(0.5, 0.5)
@@ -378,19 +378,6 @@ GlowRing.ZIndex = 0
 GlowRing.Parent = OpenButton
 Corner(GlowRing, 100)
 local GRStroke = Stroke(GlowRing, T.ACCENT, 1, 0.7)
-
--- استعادة موضع الزر مع حماية
-if State.BtnX and State.BtnY then
-    local cam = workspace.CurrentCamera
-    local vp = cam and cam.ViewportSize or Vector2.new(1280,720)
-    if State.BtnX >= 0 and State.BtnY >= 0
-       and State.BtnX <= vp.X - 72 and State.BtnY <= vp.Y - 72 then
-        OpenButton.AnchorPoint = Vector2.new(0, 0)
-        OpenButton.Position = UDim2.fromOffset(State.BtnX, State.BtnY)
-    else
-        State.BtnX = nil; State.BtnY = nil
-    end
-end
 
 -- نبض الإطار
 task.spawn(function()
@@ -411,6 +398,15 @@ task.spawn(function()
     while GUI.Parent do
         TweenService:Create(OBGrad, TweenInfo.new(10, Enum.EasingStyle.Linear), {Rotation=OBGrad.Rotation+360}):Play()
         task.wait(10); OBGrad.Rotation = OBGrad.Rotation % 360
+    end
+end)
+
+-- استعادة آخر موضع محفوظ للزر
+task.defer(function()
+    local lx = OpenButton:GetAttribute("LastX")
+    local ly = OpenButton:GetAttribute("LastY")
+    if lx and ly then
+        OpenButton.Position = UDim2.fromOffset(lx, ly)
     end
 end)
 
@@ -438,6 +434,7 @@ PanelGrad.Color = ColorSequence.new({
 })
 PanelGrad.Rotation = 90; PanelGrad.Parent = Panel
 
+-- ✨ تأثير الجسيمات (نجوم ودوائر) عند الفتح
 local FXOverlay = Instance.new("Frame")
 FXOverlay.Name = "FX"
 FXOverlay.Size = UDim2.fromScale(1,1)
@@ -489,9 +486,11 @@ Sub.TextXAlignment = Enum.TextXAlignment.Left
 Sub.Font = Enum.Font.Gotham
 Sub.ZIndex = 14
 
+-- ⚙ زر الإعدادات
 local SettingsBtn = Btn(Header, "⚙", UDim2.fromOffset(34,34), UDim2.new(1,-84,0,22), Color3.fromRGB(30,20,28))
 SettingsBtn.TextSize = 18; SettingsBtn.TextColor3 = T.GOLD; SettingsBtn.ZIndex = 15
 
+-- ✕ زر الإغلاق
 local Close = Btn(Header, "✕", UDim2.fromOffset(34,34), UDim2.new(1,-46,0,22), Color3.fromRGB(35,18,24))
 Close.TextSize = 16; Close.TextColor3 = T.ACCENT_GLOW; Close.ZIndex = 15
 
@@ -524,6 +523,7 @@ task.spawn(function()
     end
 end)
 
+-- FPS
 task.spawn(function()
     local frames, elapsed = 0, 0
     RunService.RenderStepped:Connect(function(dt)
@@ -587,7 +587,6 @@ end
 --  دوال الإعدادات
 -- ═══════════════════════════════════════════════════════════
 local Refreshers = {}
-local UpdatePresetButtons -- forward decl
 
 local function MakeRow(title, valText, y, mCB, pCB)
     local row = Instance.new("Frame")
@@ -604,8 +603,7 @@ local function MakeRow(title, valText, y, mCB, pCB)
     local m = Btn(row, "−", UDim2.fromOffset(30,30), UDim2.new(1,-75,0.5,-15))
     local p = Btn(row, "+", UDim2.fromOffset(30,30), UDim2.new(1,-40,0.5,-15))
     m.ZIndex = 13; p.ZIndex = 13
-    m.Activated:Connect(function() mCB(); SaveSettings() end)
-    p.Activated:Connect(function() pCB(); SaveSettings() end)
+    m.Activated:Connect(mCB); p.Activated:Connect(pCB)
     return val
 end
 
@@ -617,16 +615,12 @@ local function MakeToggle(title, y, getter, cb)
         b.Text = title.."     "..(on and "ON  ●" or "OFF  ○")
         b.TextColor3 = on and T.OK or Color3.fromRGB(175,175,185)
         b.TextXAlignment = Enum.TextXAlignment.Left
+        local p = Instance.new("UIPadding")
+        p.PaddingLeft = UDim.new(0, 12); p.Parent = b
         local s = b:FindFirstChildOfClass("UIStroke")
         if s then s.Color = on and Color3.fromRGB(80,160,100) or T.STROKE end
     end
-    local pad = Instance.new("UIPadding")
-    pad.PaddingLeft = UDim.new(0, 12); pad.Parent = b
-    b.Activated:Connect(function()
-        cb(); refresh()
-        if UpdatePresetButtons then UpdatePresetButtons() end
-        SaveSettings()
-    end)
+    b.Activated:Connect(function() cb(); refresh(); UpdatePresetButtons() end)
     refresh()
     return refresh
 end
@@ -707,7 +701,7 @@ Y = Y + 54
 -- ═══════════════════════════════════════════════════════════
 --  ربط الأحداث
 -- ═══════════════════════════════════════════════════════════
-UpdatePresetButtons = function()
+local function UpdatePresetButtons()
     for n, b in pairs(PB) do
         local on = State.Enabled and State.Selected == n
         b:SetAttribute("On", on)
@@ -750,7 +744,7 @@ Content.Size = UDim2.new(1,-5,0,Y+60)
 Scroll.CanvasSize = UDim2.new(0,0,0,Y+65)
 
 -- ═══════════════════════════════════════════════════════════
---  الجسيمات
+--  ✨ أنيميشن الجسيمات عند الفتح
 -- ═══════════════════════════════════════════════════════════
 local function SpawnParticles()
     for i = 1, 20 do
@@ -853,11 +847,10 @@ local function ClosePanel()
     end)
 end
 
--- سحب الزر + ضغط
+-- ✅ الزر قابل للسحب + الضغط يفتح/يسكر
 local obWasDragged = MakeDraggable(OpenButton, OpenButton, function()
-    State.BtnX = OpenButton.AbsolutePosition.X
-    State.BtnY = OpenButton.AbsolutePosition.Y
-    SaveSettings()
+    OpenButton:SetAttribute("LastX", OpenButton.AbsolutePosition.X)
+    OpenButton:SetAttribute("LastY", OpenButton.AbsolutePosition.Y)
 end)
 
 OpenButton.Activated:Connect(function()
@@ -869,10 +862,11 @@ Close.Activated:Connect(function()
     if panelOpen then ClosePanel() end
 end)
 
+-- ✅ اللوحة تُسحب من الهيدر فقط
 MakeDraggable(Panel, Header)
 
 -- ═══════════════════════════════════════════════════════════
---  لوحة الإعدادات الفرعية
+--  ⚙ لوحة الإعدادات الفرعية
 -- ═══════════════════════════════════════════════════════════
 local SettingsPanel = Instance.new("Frame")
 SettingsPanel.Name = "Settings"
@@ -949,53 +943,61 @@ RunService.Heartbeat:Connect(function()
 end)
 
 -- ═══════════════════════════════════════════════════════════
---  التهيئة النهائية
+--  التهيئة — تحميل الإعدادات المحفوظة
 -- ═══════════════════════════════════════════════════════════
-pcall(function()
-    if hasSaved and State.Enabled and Presets[State.Selected] then
-        ApplyPreset(State.Selected)
-    elseif not State.Enabled then
-        RemoveEffects()
-        for p, v in pairs(Original) do
-            pcall(function() Lighting[p] = v end)
-        end
-    else
-        ApplyPreset("REALISTIC")
-    end
-end)
-
-pcall(function()
+if LoadSettings() then
+    ApplyPreset(State.Selected)
     UpdatePresetButtons()
     for _, r in ipairs(Refreshers) do r() end
     BV.Text = string.format("%.2f", State.Brightness)
     EV.Text = string.format("%.1f", State.Exposure)
     TV.Text = string.format("%02d:00", math.floor(State.ClockTime))
-end)
+else
+    ApplyPreset("REALISTIC")
+    UpdatePresetButtons()
+    for _, r in ipairs(Refreshers) do r() end
+end
 
--- حفظ تلقائي
+-- حفظ تلقائي كل 30 ثانية
 task.spawn(function()
     while GUI.Parent do
         task.wait(30)
-        pcall(SaveSettings)
+        SaveSettings()
     end
 end)
 
-game:BindToClose(function() pcall(SaveSettings) end)
-Player.OnTeleport:Connect(function() pcall(SaveSettings) end)
-
--- ═══════════════════════════════════════════════════════════
---  أنيميشن الترحيب (آمن — الزر يظهر مباشرة)
--- ═══════════════════════════════════════════════════════════
-OpenButton.Size = UDim2.fromOffset(72, 72)
-OpenButton.BackgroundTransparency = 0
-Logo.TextTransparency = 0
-OBStroke.Transparency = 0
-GRStroke.Transparency = 0.7
-
-task.spawn(function()
-    task.wait(0.6)
-    pcall(function() OpenPanel() end)
+-- حفظ عند إغلاق اللعبة / تغيير السيرفر
+game:BindToClose(function()
+    SaveSettings()
 end)
 
-print("✅ LORLN GRAPHICS V5 — جاهز")
-print("   الزر:", OpenButton.Visible, OpenButton.AbsoluteSize, OpenButton.AbsolutePosition)
+-- حفظ عند تغيير الماب (Teleport)
+Player.OnTeleport:Connect(function()
+    SaveSettings()
+end)
+
+-- ═══════════════════════════════════════════════════════════
+--  🎬 أنيميشن الترحيب
+-- ═══════════════════════════════════════════════════════════
+task.spawn(function()
+    OpenButton.Size = UDim2.fromOffset(0,0)
+    OpenButton.BackgroundTransparency = 1
+    Logo.TextTransparency = 1
+    OBStroke.Transparency = 1
+    GRStroke.Transparency = 1
+
+    task.wait(0.4)
+
+    TweenService:Create(OpenButton, TweenInfo.new(0.6, Enum.EasingStyle.Back, Enum.EasingDirection.Out), {
+        Size = UDim2.fromOffset(72,72)
+    }):Play()
+    TweenService:Create(OpenButton, TweenInfo.new(0.4), {BackgroundTransparency=0}):Play()
+    TweenService:Create(Logo, TweenInfo.new(0.4), {TextTransparency=0}):Play()
+    TweenService:Create(OBStroke, TweenInfo.new(0.4), {Transparency=0}):Play()
+    TweenService:Create(GRStroke, TweenInfo.new(0.4), {Transparency=0.7}):Play()
+
+    task.wait(1)
+    OpenPanel()
+end)
+
+print("✅ LORLN GRAPHICS V5 — Professional Edition Ready (Auto-Save + Draggable Button)")
