@@ -1,6 +1,7 @@
 --[[
-    AIR DIVE v18.0
-    - U key = dive trigger (instead of left click)
+    AIR DIVE v20.0
+    - Capture mode: press R then any key to set dive key
+    - Auto-save settings (persists across sessions)
     - Camera direction only
     - Adaptive gravity/fall/turn threshold
     - Red theme, Hold mode, Cooldown in settings
@@ -19,6 +20,43 @@ local Workspace = game:GetService("Workspace")
 local player = Players.LocalPlayer
 
 -- ========================
+-- 🔒 Auto-Save System
+-- ========================
+local SAVE_FILE = "AirDiveConfig.json"
+
+local function loadConfig()
+    if not (isfile and readfile) then return nil end
+    if not isfile(SAVE_FILE) then return nil end
+    local ok, data = pcall(function()
+        return game:GetService("HttpService"):JSONDecode(readfile(SAVE_FILE))
+    end)
+    if ok and type(data) == "table" then
+        return data
+    end
+    return nil
+end
+
+local function saveConfig()
+    if not (writefile and isfolder) then return end
+    local ok, err = pcall(function()
+        local data = {
+            DragPower = config.DragPower,
+            MasterEnabled = config.MasterEnabled,
+            HoldMode = config.HoldMode,
+            Cooldown = config.Cooldown,
+            ClickGap = config.ClickGap,
+            DiveKeyName = config.DiveKey and config.DiveKey.Name or "U",
+        }
+        writefile(SAVE_FILE, game:GetService("HttpService"):JSONEncode(data))
+    end)
+    if not ok then
+        warn("[AIR DIVE] Save failed: " .. tostring(err))
+    end
+end
+
+local saved = loadConfig()
+
+-- ========================
 -- Config
 -- ========================
 local config = {
@@ -28,8 +66,23 @@ local config = {
     Cooldown = 2,
     ClickGap = 0.25,
     OriginalGravity = Workspace.Gravity,
-    DiveKey = Enum.KeyCode.U,   -- ✅ زر التفعيل
+    DiveKey = Enum.KeyCode.U,
+    CaptureKey = Enum.KeyCode.R,
 }
+
+-- تطبيق الإعدادات المحفوظة
+if saved then
+    if type(saved.DragPower) == "number" then config.DragPower = saved.DragPower end
+    if type(saved.MasterEnabled) == "boolean" then config.MasterEnabled = saved.MasterEnabled end
+    if type(saved.HoldMode) == "boolean" then config.HoldMode = saved.HoldMode end
+    if type(saved.Cooldown) == "number" then config.Cooldown = saved.Cooldown end
+    if type(saved.ClickGap) == "number" then config.ClickGap = saved.ClickGap end
+    if type(saved.DiveKeyName) == "string" then
+        local ok, key = pcall(function() return Enum.KeyCode[saved.DiveKeyName] end)
+        if ok and key then config.DiveKey = key end
+    end
+    print("[AIR DIVE] Config loaded from " .. SAVE_FILE)
+end
 
 -- ========================
 -- State
@@ -38,13 +91,20 @@ local character, humanoid, rootPart
 local bodyVelocity
 local isDiving = false
 local isHolding = false
+local isCapturing = false
 local cooldownEndTime = 0
 local lastTriggerTime = 0
 local diveStartYaw = nil
 local lastCameraYaw = nil
 local heartbeatConn
+local saveDebounce = 0
 local raycastParams = RaycastParams.new()
 raycastParams.FilterType = Enum.RaycastFilterType.Exclude
+
+-- حفظ مؤجل (debounce) لتجنب الكتابة المتكررة أثناء سحب السلايدر
+local function scheduleSave()
+    saveDebounce = os.clock() + 0.6
+end
 
 -- ========================
 -- Air Detection
@@ -257,8 +317,8 @@ screenGui.Parent = player:WaitForChild("PlayerGui")
 
 local mainFrame = Instance.new("Frame")
 mainFrame.Name = "MainFrame"
-mainFrame.Size = UDim2.new(0, 200, 0, 215)
-mainFrame.Position = UDim2.new(0.5, -100, 0.5, -107)
+mainFrame.Size = UDim2.new(0, 200, 0, 235)
+mainFrame.Position = UDim2.new(0.5, -100, 0.5, -117)
 mainFrame.BackgroundColor3 = Color3.fromRGB(28, 15, 15)
 mainFrame.BackgroundTransparency = 0.15
 mainFrame.BorderSizePixel = 0
@@ -297,7 +357,10 @@ statusLabel.Parent = mainFrame
 
 function updateStatusLabel()
     if not statusLabel then return end
-    if not config.MasterEnabled then
+    if isCapturing then
+        statusLabel.Text = "⌨ اضغط أي زر للتسجيل..."
+        statusLabel.TextColor3 = Color3.fromRGB(255, 220, 80)
+    elseif not config.MasterEnabled then
         statusLabel.Text = "✕ DISABLED (O)"
         statusLabel.TextColor3 = Color3.fromRGB(120, 60, 60)
     elseif isDiving then
@@ -307,7 +370,7 @@ function updateStatusLabel()
         statusLabel.Text = string.format("◌ COOLDOWN %.1fs", cooldownEndTime - os.clock())
         statusLabel.TextColor3 = Color3.fromRGB(255, 160, 80)
     else
-        statusLabel.Text = "○ READY (Press U)"
+        statusLabel.Text = "○ READY [Key: " .. config.DiveKey.Name .. "]"
         statusLabel.TextColor3 = Color3.fromRGB(180, 140, 140)
     end
 end
@@ -316,7 +379,7 @@ local holdBtn = Instance.new("TextButton")
 holdBtn.Size = UDim2.new(0.9, 0, 0, 26)
 holdBtn.Position = UDim2.new(0.05, 0, 0, 46)
 holdBtn.BackgroundColor3 = Color3.fromRGB(80, 30, 30)
-holdBtn.Text = "Hold: OFF  (U = اندفاع)"
+holdBtn.Text = "Hold: OFF"
 holdBtn.TextColor3 = Color3.fromRGB(255, 220, 220)
 holdBtn.Font = Enum.Font.Gotham
 holdBtn.TextSize = 11
@@ -326,9 +389,28 @@ local hCorner = Instance.new("UICorner")
 hCorner.CornerRadius = UDim.new(0, 6)
 hCorner.Parent = holdBtn
 
+local keyBtn = Instance.new("TextButton")
+keyBtn.Size = UDim2.new(0.9, 0, 0, 26)
+keyBtn.Position = UDim2.new(0.05, 0, 0, 78)
+keyBtn.BackgroundColor3 = Color3.fromRGB(60, 25, 25)
+keyBtn.Text = "Key: " .. config.DiveKey.Name .. "  (R = تسجيل)"
+keyBtn.TextColor3 = Color3.fromRGB(255, 200, 200)
+keyBtn.Font = Enum.Font.Gotham
+keyBtn.TextSize = 11
+keyBtn.Parent = mainFrame
+
+local kCorner2 = Instance.new("UICorner")
+kCorner2.CornerRadius = UDim.new(0, 6)
+kCorner2.Parent = keyBtn
+
+keyBtn.MouseButton1Click:Connect(function()
+    isCapturing = true
+    updateStatusLabel()
+end)
+
 local dragLabel = Instance.new("TextLabel")
 dragLabel.Size = UDim2.new(1, 0, 0, 18)
-dragLabel.Position = UDim2.new(0, 0, 0, 82)
+dragLabel.Position = UDim2.new(0, 0, 0, 110)
 dragLabel.BackgroundTransparency = 1
 dragLabel.Text = "DRAG  •  " .. config.DragPower
 dragLabel.TextColor3 = Color3.fromRGB(230, 200, 200)
@@ -338,7 +420,7 @@ dragLabel.Parent = mainFrame
 
 local sliderBg = Instance.new("Frame")
 sliderBg.Size = UDim2.new(0.9, 0, 0, 8)
-sliderBg.Position = UDim2.new(0.05, 0, 0, 102)
+sliderBg.Position = UDim2.new(0.05, 0, 0, 130)
 sliderBg.BackgroundColor3 = Color3.fromRGB(60, 35, 35)
 sliderBg.BorderSizePixel = 0
 sliderBg.Parent = mainFrame
@@ -366,29 +448,39 @@ sliderKnob.Position = UDim2.new(initialRatio, -7, 0.5, -7)
 sliderKnob.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
 sliderKnob.Parent = sliderBg
 
-local kCorner = Instance.new("UICorner")
-kCorner.CornerRadius = UDim.new(1, 0)
-kCorner.Parent = sliderKnob
+local kCorner3 = Instance.new("UICorner")
+kCorner3.CornerRadius = UDim.new(1, 0)
+kCorner3.Parent = sliderKnob
 
 local hintLabel = Instance.new("TextLabel")
 hintLabel.Size = UDim2.new(1, 0, 0, 16)
-hintLabel.Position = UDim2.new(0, 0, 0, 124)
+hintLabel.Position = UDim2.new(0, 0, 0, 152)
 hintLabel.BackgroundTransparency = 1
-hintLabel.Text = "[U] = اندفاع (بالهواء فقط)"
+hintLabel.Text = "[R] تسجيل زر | الزر الحالي: " .. config.DiveKey.Name
 hintLabel.TextColor3 = Color3.fromRGB(255, 140, 140)
 hintLabel.Font = Enum.Font.Gotham
-hintLabel.TextSize = 11
+hintLabel.TextSize = 10
 hintLabel.Parent = mainFrame
 
 local hint2 = Instance.new("TextLabel")
 hint2.Size = UDim2.new(1, 0, 0, 14)
-hint2.Position = UDim2.new(0, 0, 0, 142)
+hint2.Position = UDim2.new(0, 0, 0, 170)
 hint2.BackgroundTransparency = 1
 hint2.Text = "اتجاه: الكاميرا | [O] = تعطيل"
 hint2.TextColor3 = Color3.fromRGB(200, 120, 100)
 hint2.Font = Enum.Font.Gotham
 hint2.TextSize = 10
 hint2.Parent = mainFrame
+
+local saveHint = Instance.new("TextLabel")
+saveHint.Size = UDim2.new(1, 0, 0, 14)
+saveHint.Position = UDim2.new(0, 0, 0, 186)
+saveHint.BackgroundTransparency = 1
+saveHint.Text = "💾 حفظ تلقائي"
+saveHint.TextColor3 = Color3.fromRGB(255, 180, 120)
+saveHint.Font = Enum.Font.Gotham
+saveHint.TextSize = 9
+saveHint.Parent = mainFrame
 
 local hideHint = Instance.new("TextLabel")
 hideHint.Size = UDim2.new(1, 0, 0, 14)
@@ -411,6 +503,7 @@ local function updateSlider(mouseX)
     sliderFill.Size = UDim2.new(r, 0, 1, 0)
     sliderKnob.Position = UDim2.new(r, -7, 0.5, -7)
     dragLabel.Text = "DRAG  •  " .. v
+    scheduleSave()
 end
 
 sliderBg.InputBegan:Connect(function(input)
@@ -429,16 +522,19 @@ end)
 UserInputService.InputEnded:Connect(function(input)
     if input.UserInputType == Enum.UserInputType.MouseButton1
        or input.UserInputType == Enum.UserInputType.Touch then
-        draggingSlider = false
+        if draggingSlider then
+            draggingSlider = false
+            saveConfig()
+        end
     end
 end)
 
 local function updateHoldVisual()
     if config.HoldMode then
-        holdBtn.Text = "Hold: ON  (لازم تضغط U)"
+        holdBtn.Text = "Hold: ON"
         holdBtn.BackgroundColor3 = Color3.fromRGB(220, 50, 50)
     else
-        holdBtn.Text = "Hold: OFF  (U = اندفاع)"
+        holdBtn.Text = "Hold: OFF"
         holdBtn.BackgroundColor3 = Color3.fromRGB(80, 30, 30)
     end
 end
@@ -446,6 +542,7 @@ end
 holdBtn.MouseButton1Click:Connect(function()
     config.HoldMode = not config.HoldMode
     updateHoldVisual()
+    saveConfig()
 end)
 
 -- ⚙ Settings (Cooldown فقط)
@@ -563,6 +660,7 @@ local function updateCD(mouseX)
     cdBarFill.Size = UDim2.new(r, 0, 1, 0)
     cdKnob.Position = UDim2.new(r, -7, 0.5, -7)
     spValue.Text = string.format("%.1fs", v)
+    scheduleSave()
 end
 
 cdBarBg.InputBegan:Connect(function(input)
@@ -581,28 +679,60 @@ end)
 UserInputService.InputEnded:Connect(function(input)
     if input.UserInputType == Enum.UserInputType.MouseButton1
        or input.UserInputType == Enum.UserInputType.Touch then
-        draggingCD = false
+        if draggingCD then
+            draggingCD = false
+            saveConfig()
+        end
     end
 end)
 
 -- ========================
--- ✅ Input handlers (U key فقط)
+-- ✅ Input handlers
 -- ========================
 UserInputService.InputBegan:Connect(function(input, gameProcessed)
+    -- إخفاء الواجهة
     if input.KeyCode == Enum.KeyCode.P then
         screenGui.Enabled = not screenGui.Enabled
         return
     end
+
+    -- تعطيل/تفعيل
     if input.KeyCode == Enum.KeyCode.O then
         config.MasterEnabled = not config.MasterEnabled
         if not config.MasterEnabled then stopDive() end
+        updateStatusLabel()
+        saveConfig()
+        return
+    end
+
+    -- وضع التسجيل: أول زر يُضغط يصبح زر الاندفاع الجديد
+    if isCapturing then
+        if input.UserInputType == Enum.UserInputType.Keyboard then
+            if input.KeyCode ~= Enum.KeyCode.P
+               and input.KeyCode ~= Enum.KeyCode.O
+               and input.KeyCode ~= config.CaptureKey then
+                config.DiveKey = input.KeyCode
+                isCapturing = false
+                updateStatusLabel()
+                keyBtn.Text = "Key: " .. config.DiveKey.Name .. "  (R = تسجيل)"
+                hintLabel.Text = "[R] تسجيل زر | الزر الحالي: " .. config.DiveKey.Name
+                saveConfig()
+                print("[AIR DIVE] Dive key set to: " .. input.KeyCode.Name)
+            end
+        end
+        return
+    end
+
+    -- تفعيل وضع التسجيل
+    if input.KeyCode == config.CaptureKey then
+        isCapturing = true
         updateStatusLabel()
         return
     end
 
     if gameProcessed then return end
 
-    -- ✅ U key = اندفاع
+    -- زر الاندفاع (اللي تم تسجيله)
     if input.KeyCode == config.DiveKey then
         if not isAirborne() then
             task.wait(0.1)
@@ -637,6 +767,19 @@ UserInputService.InputEnded:Connect(function(input)
 end)
 
 -- ========================
+-- Auto-Save Loop (debounce + عند المغادرة)
+-- ========================
+task.spawn(function()
+    while true do
+        task.wait(0.5)
+        if saveDebounce > 0 and os.clock() >= saveDebounce then
+            saveDebounce = 0
+            saveConfig()
+        end
+    end
+end)
+
+-- ========================
 -- Lifecycle
 -- ========================
 local function setupCharacter(char)
@@ -660,8 +803,15 @@ player.CharacterAdded:Connect(setupCharacter)
 
 updateStatusLabel()
 updateHoldVisual()
+keyBtn.Text = "Key: " .. config.DiveKey.Name .. "  (R = تسجيل)"
+hintLabel.Text = "[R] تسجيل زر | الزر الحالي: " .. config.DiveKey.Name
 
 _G.AirDiveInstance = screenGui
+
+-- حفظ عند إغلاق الواجهة/المغادرة
+game:BindToClose(function()
+    saveConfig()
+end)
 
 screenGui.Destroying:Connect(function()
     if _G.AirDiveInstance == screenGui then
@@ -670,6 +820,7 @@ screenGui.Destroying:Connect(function()
     if heartbeatConn then heartbeatConn:Disconnect() end
     if bodyVelocity then bodyVelocity:Destroy() end
     Workspace.Gravity = config.OriginalGravity
+    saveConfig()
 end)
 
-print("[AIR DIVE v18.0] U key = dive trigger")
+print("[AIR DIVE v20.0] Auto-save enabled | File: " .. SAVE_FILE)
